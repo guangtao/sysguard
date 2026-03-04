@@ -1,8 +1,9 @@
 #!/bin/bash
 # ============================================================
 #  SysGuard - Linux System Inspector & Security Monitor
-#  Version: 2.0
+#  Version: 2.1
 #  Usage: bash sysguard.sh [--scan|--report|--monitor|--help]
+#  Enhanced: Multi-OS Support + Network Traffic Analysis
 # ============================================================
 
 # ── 颜色定义 ──────────────────────────────────────────────────
@@ -48,7 +49,7 @@ print_banner() {
   ╚══════╝   ╚═╝   ╚══════╝ ╚═════╝  ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚═════╝
 EOF
     echo -e "${RESET}"
-    printf "${GRAY}%*s${RESET}\n" $(( (TERM_WIDTH + 28) / 2 )) "Linux System Inspector & Security Monitor v2.0"
+    printf "${GRAY}%*s${RESET}\n" $(( (TERM_WIDTH + 28) / 2 )) "Linux System Inspector & Security Monitor v2.1"
     printf "${GRAY}%*s${RESET}\n" $(( (TERM_WIDTH + 20) / 2 )) "Scan Time: $(date '+%Y-%m-%d %H:%M:%S')"
     echo
 }
@@ -133,21 +134,72 @@ spinner_stop() {
 }
 
 # ══════════════════════════════════════════════════════════════
-# 模块1: 系统基本信息
+# 操作系统检测函数（增强版）
+# ══════════════════════════════════════════════════════════════
+detect_os_type() {
+    local os_type="Unknown"
+    local os_version=""
+    
+    if [ -f /etc/os-release ]; then
+        . /etc/os-release
+        case "$ID" in
+            ubuntu|debian)
+                os_type="Ubuntu/Debian"
+                os_version="$VERSION_ID"
+                ;;
+            centos|rhel|rocky|almalinux)
+                os_type="CentOS/RHEL"
+                os_version="$VERSION_ID"
+                ;;
+            openeuler|euler)
+                os_type="openEuler"
+                os_version="$VERSION_ID"
+                ;;
+            kylin)
+                os_type="Kylin"
+                os_version="$VERSION_ID"
+                ;;
+            *)
+                os_type="$ID"
+                os_version="$VERSION_ID"
+                ;;
+        esac
+        echo "$os_type|$os_version|$PRETTY_NAME"
+    elif [ -f /etc/redhat-release ]; then
+        local content=$(cat /etc/redhat-release)
+        if echo "$content" | grep -qi "centos"; then
+            os_type="CentOS"
+        elif echo "$content" | grep -qi "red hat"; then
+            os_type="RHEL"
+        fi
+        os_version=$(echo "$content" | grep -oP '\d+\.\d+' | head -1)
+        echo "$os_type|$os_version|$content"
+    else
+        echo "Unknown||$(uname -s)"
+    fi
+}
+
+# ══════════════════════════════════════════════════════════════
+# 模块1: 系统基本信息（增强版）
 # ══════════════════════════════════════════════════════════════
 scan_system_info() {
     section_header "系统基础信息" "🖥️"
     
     local os_name kernel arch hostname uptime_str cpu_model cpu_cores mem_total mem_used mem_pct
     
-    # OS 信息
-    if [ -f /etc/os-release ]; then
-        os_name=$(. /etc/os-release && echo "$PRETTY_NAME")
-    elif [ -f /etc/redhat-release ]; then
-        os_name=$(cat /etc/redhat-release)
-    else
-        os_name=$(uname -s)
-    fi
+    # OS 信息（增强检测）
+    local os_info=$(detect_os_type)
+    local os_type=$(echo "$os_info" | cut -d'|' -f1)
+    local os_ver=$(echo "$os_info" | cut -d'|' -f2)
+    os_name=$(echo "$os_info" | cut -d'|' -f3)
+    
+    # 特殊标记国产操作系统
+    local os_badge=""
+    case "$os_type" in
+        "openEuler"|"Kylin")
+            os_badge="${GREEN}[国产OS]${RESET} "
+            ;;
+    esac
     
     kernel=$(uname -r)
     arch=$(uname -m)
@@ -582,6 +634,7 @@ interactive_menu() {
         echo -e "  ${CYAN}[6]${RESET} ${WHITE}日志分析${RESET}              ${GRAY}系统日志关键事件扫描${RESET}"
         echo -e "  ${CYAN}[7]${RESET} ${WHITE}查看历史报告${RESET}          ${GRAY}浏览已生成的报告文件${RESET}"
         echo -e "  ${CYAN}[8]${RESET} ${WHITE}实时日志监控${RESET}          ${GRAY}实时查看系统/安全日志${RESET}"
+        echo -e "  ${CYAN}[9]${RESET} ${WHITE}网络流量分析${RESET}          ${GRAY}进程端口关联、流量统计${RESET}"
         echo -e "  ${RED}[0]${RESET} ${WHITE}退出${RESET}"
         echo
         separator "─" "$CYAN"
@@ -600,6 +653,7 @@ interactive_menu() {
                 scan_processes
                 scan_security
                 scan_logs
+                scan_network_traffic
                 print_summary
                 echo
                 printf "  按 ${CYAN}Enter${RESET} 返回主菜单..."
@@ -612,6 +666,7 @@ interactive_menu() {
             6) print_banner; scan_logs; echo; read -rp $'  按 Enter 返回...' ;;
             7) view_reports ;;
             8) realtime_monitor ;;
+            9) print_banner; scan_network_traffic; echo; read -rp $'  按 Enter 返回...' ;;
             0) echo -e "\n  ${GREEN}再见！${RESET}\n"; exit 0 ;;
             *) echo -e "  ${RED}无效选项，请重新输入${RESET}"; sleep 1 ;;
         esac
@@ -643,6 +698,204 @@ view_reports() {
         fi
     fi
     read -rp $'  按 Enter 返回...'
+}
+
+# ══════════════════════════════════════════════════════════════
+# 模块7: 网络流量与端口分析（新增）
+# ══════════════════════════════════════════════════════════════
+scan_network_traffic() {
+    section_header "网络流量与端口分析" "📡"
+
+    # ── 进程端口关联分析 ──
+    echo -e "  ${BOLD}监听端口及关联进程:${RESET}"
+    printf "  ${GRAY}  %-8s  %-6s  %-7s  %-26s  %s${RESET}\n" "端口" "协议" "PID" "进程名称" "用户"
+    separator "─" "$GRAY"
+
+    if command -v ss &>/dev/null; then
+        ss -tlnp 2>/dev/null | awk 'NR>1' | while read -r line; do
+            local proto=$(echo "$line" | awk '{print $1}')
+            local local_addr=$(echo "$line" | awk '{print $4}')
+            local port=$(echo "$local_addr" | rev | cut -d':' -f1 | rev)
+            local process=$(echo "$line" | awk '{print $6}' | grep -oP 'pid=\K[0-9]+' 2>/dev/null | head -1)
+
+            if [ -n "$process" ] && [ "$process" != "" ]; then
+                local proc_name=$(ps -p "$process" -o comm= 2>/dev/null)
+                local proc_user=$(ps -p "$process" -o user= 2>/dev/null)
+                printf "  ${GREEN}  %-8s${RESET}  %-6s  %-7s  %-26s  ${CYAN}%s${RESET}\n" \
+                    "$port" "$proto" "$process" "${proc_name:0:26}" "$proc_user"
+            fi
+        done | head -20
+    elif command -v netstat &>/dev/null; then
+        netstat -tlnp 2>/dev/null | awk 'NR>2' | while read -r line; do
+            local proto=$(echo "$line" | awk '{print $1}')
+            local local_addr=$(echo "$line" | awk '{print $4}')
+            local port=$(echo "$local_addr" | rev | cut -d':' -f1 | rev)
+            local pid_prog=$(echo "$line" | awk '{print $7}')
+            local process=$(echo "$pid_prog" | cut -d'/' -f1)
+            local proc_name=$(echo "$pid_prog" | cut -d'/' -f2)
+
+            if [ -n "$process" ] && [ "$process" != "-" ]; then
+                local proc_user=$(ps -p "$process" -o user= 2>/dev/null)
+                printf "  ${GREEN}  %-8s${RESET}  %-6s  %-7s  %-26s  ${CYAN}%s${RESET}\n" \
+                    "$port" "$proto" "$process" "${proc_name:0:26}" "$proc_user"
+            fi
+        done | head -20
+    fi
+
+    # ── 活跃连接 ──
+    echo
+    echo -e "  ${BOLD}活跃连接及关联进程 (TOP 15):${RESET}"
+    printf "  ${GRAY}  %-22s  %-22s  %-8s  %s${RESET}\n" "本地地址" "远程地址" "状态" "进程"
+    separator "─" "$GRAY"
+
+    if command -v ss &>/dev/null; then
+        ss -tnp 2>/dev/null | grep ESTAB | head -15 | while read -r line; do
+            local local_addr=$(echo "$line" | awk '{print $4}')
+            local remote_addr=$(echo "$line" | awk '{print $5}')
+            local state=$(echo "$line" | awk '{print $1}')
+            local process=$(echo "$line" | awk '{print $6}' | grep -oP 'pid=\K[0-9]+' 2>/dev/null | head -1)
+            local proc_name=""
+            [ -n "$process" ] && proc_name=$(ps -p "$process" -o comm= 2>/dev/null)
+
+            printf "  ${GRAY}  %-22s  %-22s${RESET}  ${GREEN}%-8s${RESET}  ${CYAN}%s${RESET}\n" \
+                "${local_addr:0:22}" "${remote_addr:0:22}" "$state" "${proc_name:0:20}"
+        done
+    fi
+
+    # ── 网络接口流量统计 ──
+    echo
+    echo -e "  ${BOLD}网络接口流量统计:${RESET}"
+    printf "  ${GRAY}  %-12s  %-16s  %-16s  %s${RESET}\n" "接口" "接收(RX)" "发送(TX)" "总计"
+    separator "─" "$GRAY"
+
+    if [ -f /proc/net/dev ]; then
+        awk 'NR>2 {
+            iface=$1; sub(/:$/,"",iface)
+            rx=$2; tx=$10
+            total=rx+tx
+
+            if(rx>1073741824) rxs=sprintf("%.2f GB", rx/1073741824)
+            else if(rx>1048576) rxs=sprintf("%.2f MB", rx/1048576)
+            else if(rx>1024) rxs=sprintf("%.2f KB", rx/1024)
+            else rxs=sprintf("%d B", rx)
+
+            if(tx>1073741824) txs=sprintf("%.2f GB", tx/1073741824)
+            else if(tx>1048576) txs=sprintf("%.2f MB", tx/1048576)
+            else if(tx>1024) txs=sprintf("%.2f KB", tx/1024)
+            else txs=sprintf("%d B", tx)
+
+            if(total>1073741824) ts=sprintf("%.2f GB", total/1073741824)
+            else if(total>1048576) ts=sprintf("%.2f MB", total/1048576)
+            else if(total>1024) ts=sprintf("%.2f KB", total/1024)
+            else ts=sprintf("%d B", total)
+
+            printf "  \033[0;36m  %-12s\033[0m  %-16s  %-16s  \033[0;32m%s\033[0m\n", iface, rxs, txs, ts
+        }' /proc/net/dev
+    else
+        echo -e "  ${GRAY}  /proc/net/dev 不可用${RESET}"
+    fi
+
+    # ── 端口连接数 TOP 10 ──
+    echo
+    echo -e "  ${BOLD}端口连接数排行 (TOP 10):${RESET}"
+    printf "  ${GRAY}  %-8s  %-8s  %s${RESET}\n" "端口" "连接数" "状态分布"
+    separator "─" "$GRAY"
+
+    if command -v ss &>/dev/null; then
+        ss -tan 2>/dev/null | awk '
+        NR>1 && $1!="State" {
+            n=split($4, a, ":")
+            port=a[n]
+            state=$1
+            if(port ~ /^[0-9]+$/) {
+                ports[port]++
+                states[port","state]++
+            }
+        }
+        END {
+            for(p in ports) {
+                e=states[p",ESTAB"]+0
+                l=states[p",LISTEN"]+0
+                t=states[p",TIME-WAIT"]+0
+                printf "%s|%d|ESTAB:%d LISTEN:%d TW:%d\n", p, ports[p], e, l, t
+            }
+        }' | sort -t'|' -k2 -nr | head -10 | while IFS='|' read -r port count detail; do
+            printf "  ${GREEN}  %-8s${RESET}  %-8s  ${GRAY}%s${RESET}\n" "$port" "$count" "$detail"
+        done
+    fi
+
+    # ── TCP 连接状态统计 ──
+    echo
+    echo -e "  ${BOLD}TCP 连接状态统计:${RESET}"
+    separator "─" "$GRAY"
+
+    if command -v ss &>/dev/null; then
+        ss -tan 2>/dev/null | awk '
+        NR>1 && $1!="State" {
+            s[$1]++; total++
+        }
+        END {
+            printf "  \033[0;90m  %-16s  %-8s  %s\033[0m\n", "状态", "数量", "占比"
+            for(k in s) {
+                pct=sprintf("%.1f%%", s[k]*100/total)
+                printf "  \033[0;36m  %-16s\033[0m  \033[0;32m%-8d\033[0m  %s\n", k, s[k], pct
+            }
+            printf "  \033[1;37m  %-16s  %-8d\033[0m\n", "总计", total
+        }'
+    elif command -v netstat &>/dev/null; then
+        netstat -tan 2>/dev/null | awk '
+        NR>2 {
+            s[$6]++; total++
+        }
+        END {
+            printf "  \033[0;90m  %-16s  %-8s  %s\033[0m\n", "状态", "数量", "占比"
+            for(k in s) {
+                pct=sprintf("%.1f%%", s[k]*100/total)
+                printf "  \033[0;36m  %-16s\033[0m  \033[0;32m%-8d\033[0m  %s\n", k, s[k], pct
+            }
+            printf "  \033[1;37m  %-16s  %-8d\033[0m\n", "总计", total
+        }'
+    fi
+
+    # ── 高流量端口识别 ──
+    echo
+    echo -e "  ${BOLD}⚠ 高流量端口识别:${RESET}"
+
+    if command -v ss &>/dev/null; then
+        local high_traffic=$(ss -tan 2>/dev/null | awk '
+        NR>1 && $1!="State" {
+            n=split($4, a, ":")
+            port=a[n]
+            if(port ~ /^[0-9]+$/) ports[port]++
+        }
+        END {
+            for(p in ports) {
+                if(ports[p]>50) printf "  端口 %s: %d 个连接 (高流量)\n", p, ports[p]
+            }
+        }')
+
+        if [ -n "$high_traffic" ]; then
+            echo -e "${YELLOW}${high_traffic}${RESET}"
+        else
+            status_badge "OK" "未检测到异常高流量端口"
+        fi
+    fi
+
+    # ── 保存到报告 ──
+    {
+        echo ""
+        echo "=== 网络流量与端口分析 ==="
+        echo "扫描时间: $(date)"
+        echo "--- 监听端口 ---"
+        if command -v ss &>/dev/null; then
+            ss -tlnp 2>/dev/null | head -20
+        fi
+        echo "--- TCP 连接状态 ---"
+        if command -v ss &>/dev/null; then
+            ss -tan 2>/dev/null | awk 'NR>1{s[$1]++}END{for(k in s)print k,s[k]}'
+        fi
+        echo ""
+    } >> "$REPORT_FILE"
 }
 
 realtime_monitor() {
