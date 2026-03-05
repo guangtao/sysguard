@@ -423,24 +423,18 @@ scan_security() {
     # 最近登录失败记录
     echo
     echo -e "  ${BOLD}认证失败记录 (最近10条):${RESET}"
-    if [ -f /var/log/auth.log ]; then
-        grep "Failed password\|authentication failure" /var/log/auth.log 2>/dev/null | tail -5 | while read -r line; do
+    local auth_log=""
+    [ -f /var/log/auth.log ] && auth_log="/var/log/auth.log"
+    [ -z "$auth_log" ] && [ -f /var/log/secure ] && auth_log="/var/log/secure"
+    if [ -n "$auth_log" ]; then
+        while IFS= read -r line; do
             echo -e "  ${RED}  [!]${RESET} ${GRAY}${line:0:100}${RESET}"
-            ((SECURITY_EVENTS++))
-        done
-    elif [ -f /var/log/secure ]; then
-        grep "Failed password\|authentication failure" /var/log/secure 2>/dev/null | tail -5 | while read -r line; do
-            echo -e "  ${RED}  [!]${RESET} ${GRAY}${line:0:100}${RESET}"
-        done
+        done < <(grep "Failed password\|authentication failure" "$auth_log" 2>/dev/null | tail -5)
     fi
     
     # 暴力破解检测
     local fail_count=0
-    if [ -f /var/log/auth.log ]; then
-        fail_count=$(grep -c "Failed password" /var/log/auth.log 2>/dev/null || echo 0)
-    elif [ -f /var/log/secure ]; then
-        fail_count=$(grep -c "Failed password" /var/log/secure 2>/dev/null || echo 0)
-    fi
+    [ -n "$auth_log" ] && fail_count=$(grep -c "Failed password" "$auth_log" 2>/dev/null || echo 0)
     
     if [ "$fail_count" -gt 100 ]; then
         status_badge "SEC" "检测到大量SSH认证失败 (${fail_count} 次)，可能存在暴力破解攻击！"
