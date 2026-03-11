@@ -635,6 +635,7 @@ interactive_menu() {
         echo -e "  ${CYAN}[7]${RESET} ${WHITE}查看历史报告${RESET}          ${GRAY}浏览已生成的报告文件${RESET}"
         echo -e "  ${CYAN}[8]${RESET} ${WHITE}实时日志监控${RESET}          ${GRAY}实时查看系统/安全日志${RESET}"
         echo -e "  ${CYAN}[9]${RESET} ${WHITE}网络流量分析${RESET}          ${GRAY}进程端口关联、流量统计${RESET}"
+        echo -e "  ${CYAN}[10]${RESET} ${WHITE}Docker 容器检查${RESET}       ${GRAY}容器部署、资源、镜像、网络${RESET}"
         echo -e "  ${RED}[0]${RESET} ${WHITE}退出${RESET}"
         echo
         separator "─" "$CYAN"
@@ -654,6 +655,7 @@ interactive_menu() {
                 scan_security
                 scan_logs
                 scan_network_traffic
+                scan_docker
                 print_summary
                 echo
                 printf "  按 ${CYAN}Enter${RESET} 返回主菜单..."
@@ -667,6 +669,7 @@ interactive_menu() {
             7) view_reports ;;
             8) realtime_monitor ;;
             9) print_banner; scan_network_traffic; echo; read -rp $'  按 Enter 返回...' ;;
+            10) print_banner; scan_docker; echo; read -rp $'  按 Enter 返回...' ;;
             0) echo -e "\n  ${GREEN}再见！${RESET}\n"; exit 0 ;;
             *) echo -e "  ${RED}无效选项，请重新输入${RESET}"; sleep 1 ;;
         esac
@@ -898,6 +901,279 @@ scan_network_traffic() {
     } >> "$REPORT_FILE"
 }
 
+# ══════════════════════════════════════════════════════════════
+# 模块8: Docker 容器部署情况检查
+# ══════════════════════════════════════════════════════════════
+scan_docker() {
+    section_header "Docker 容器部署情况" "🐳"
+
+    # ── 检查 Docker 是否安装 ──
+    if ! command -v docker &>/dev/null; then
+        status_badge "INFO" "未检测到 Docker，跳过容器检查"
+        echo "  [INFO] Docker 未安装" >> "$REPORT_FILE"
+        return
+    fi
+
+    # ── Docker 版本与基本信息 ──
+    echo -e "  ${BOLD}Docker 环境信息:${RESET}"
+    local docker_version
+    docker_version=$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo "无法获取")
+    info_line "Docker 版本" "$docker_version" "$CYAN"
+
+    local docker_root
+    docker_root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo "未知")
+    info_line "存储目录" "$docker_root"
+
+    local storage_driver
+    storage_driver=$(docker info --format '{{.Driver}}' 2>/dev/null || echo "未知")
+    info_line "存储驱动" "$storage_driver"
+
+    local docker_status
+    docker_status=$(systemctl is-active docker 2>/dev/null || echo "未知")
+    if [ "$docker_status" = "active" ]; then
+        status_badge "OK" "Docker 服务运行中"
+    else
+        status_badge "WARN" "Docker 服务状态: ${docker_status}"
+    fi
+
+    # ── 容器统计概览 ──
+    echo
+    echo -e "  ${BOLD}容器统计概览:${RESET}"
+    local total_containers running_containers stopped_containers paused_containers
+    total_containers=$(docker ps -a --format '{{.ID}}' 2>/dev/null | wc -l)
+    running_containers=$(docker ps --format '{{.ID}}' 2>/dev/null | wc -l)
+    stopped_containers=$(docker ps -a --filter "status=exited" --format '{{.ID}}' 2>/dev/null | wc -l)
+    paused_containers=$(docker ps -a --filter "status=paused" --format '{{.ID}}' 2>/dev/null | wc -l)
+
+    info_line "容器总数" "$total_containers"
+    info_line "运行中" "$running_containers" "$GREEN"
+    info_line "已停止" "$stopped_containers" "$RED"
+    info_line "已暂停" "$paused_containers" "$YELLOW"
+
+    if [ "$stopped_containers" -gt 0 ]; then
+        status_badge "WARN" "有 ${stopped_containers} 个容器处于停止状态"
+    fi
+
+    # ── 运行中的容器详情 ──
+    echo
+    echo -e "  ${BOLD}运行中的容器:${RESET}"
+    printf "  ${GRAY}  %-14s  %-25s  %-18s  %-10s  %-20s  %s${RESET}\n" \
+        "容器ID" "名称" "镜像" "状态" "端口映射" "运行时长"
+    separator "─" "$GRAY"
+
+    if [ "$running_containers" -gt 0 ]; then
+        docker ps --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}|{{.Ports}}' 2>/dev/null | while IFS='|' read -r cid cname cimage cstatus cports; do
+            # 截断过长的字段
+            printf "  ${GREEN}  %-14s${RESET}  ${WHITE}%-25s${RESET}  ${CYAN}%-18s${RESET}  ${GREEN}%-10s${RESET}  ${YELLOW}%-20s${RESET}  %s\n" \
+                "${cid:0:14}" "${cname:0:25}" "${cimage:0:18}" "运行中" "${cports:0:20}" "${cstatus}"
+        done
+    else
+        echo -e "  ${GRAY}  暂无运行中的容器${RESET}"
+    fi
+
+    # ── 已停止的容器 ──
+    if [ "$stopped_containers" -gt 0 ]; then
+        echo
+        echo -e "  ${BOLD}已停止的容器:${RESET}"
+        printf "  ${GRAY}  %-14s  %-25s  %-25s  %s${RESET}\n" "容器ID" "名称" "镜像" "退出状态"
+        separator "─" "$GRAY"
+
+        docker ps -a --filter "status=exited" --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}' 2>/dev/null | head -10 | while IFS='|' read -r cid cname cimage cstatus; do
+            printf "  ${RED}  %-14s${RESET}  %-25s  %-25s  ${RED}%s${RESET}\n" \
+                "${cid:0:14}" "${cname:0:25}" "${cimage:0:25}" "${cstatus}"
+        done
+
+        # 检查异常退出的容器
+        local abnormal_exits
+        abnormal_exits=$(docker ps -a --filter "status=exited" --format '{{.Names}} {{.Status}}' 2>/dev/null | grep -v "Exited (0)" | head -5)
+        if [ -n "$abnormal_exits" ]; then
+            echo
+            status_badge "WARN" "以下容器异常退出 (非0退出码):"
+            echo "$abnormal_exits" | while read -r line; do
+                echo -e "  ${RED}    ✗ ${line}${RESET}"
+            done
+        fi
+    fi
+
+    # ── 容器资源使用情况 ──
+    if [ "$running_containers" -gt 0 ]; then
+        echo
+        echo -e "  ${BOLD}容器资源使用情况:${RESET}"
+        printf "  ${GRAY}  %-20s  %-12s  %-22s  %-22s  %s${RESET}\n" \
+            "名称" "CPU%" "内存使用" "网络 I/O" "磁盘 I/O"
+        separator "─" "$GRAY"
+
+        docker stats --no-stream --format '{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.NetIO}}|{{.BlockIO}}' 2>/dev/null | while IFS='|' read -r sname scpu smem snet sblock; do
+            # CPU 使用率颜色
+            local cpu_val=${scpu%%%}
+            local cpu_color="$GREEN"
+            # 使用 awk 进行浮点数比较
+            if echo "$cpu_val" | awk '{exit ($1 > 80) ? 0 : 1}' 2>/dev/null; then
+                cpu_color="$RED"
+            elif echo "$cpu_val" | awk '{exit ($1 > 50) ? 0 : 1}' 2>/dev/null; then
+                cpu_color="$YELLOW"
+            fi
+
+            printf "  ${WHITE}  %-20s${RESET}  ${cpu_color}%-12s${RESET}  %-22s  %-22s  %s\n" \
+                "${sname:0:20}" "$scpu" "${smem:0:22}" "${snet:0:22}" "${sblock}"
+        done
+
+        # 检查高资源使用容器
+        echo
+        docker stats --no-stream --format '{{.Name}}|{{.CPUPerc}}|{{.MemPerc}}' 2>/dev/null | while IFS='|' read -r sname scpu smem; do
+            local cpu_val=${scpu%%%}
+            local mem_val=${smem%%%}
+            if echo "$cpu_val" | awk '{exit ($1 > 80) ? 0 : 1}' 2>/dev/null; then
+                status_badge "WARN" "容器 ${sname} CPU 使用率过高: ${scpu}"
+            fi
+            if echo "$mem_val" | awk '{exit ($1 > 80) ? 0 : 1}' 2>/dev/null; then
+                status_badge "WARN" "容器 ${sname} 内存使用率过高: ${smem}"
+            fi
+        done
+    fi
+
+    # ── 容器网络 ──
+    echo
+    echo -e "  ${BOLD}Docker 网络:${RESET}"
+    printf "  ${GRAY}  %-20s  %-12s  %-18s  %s${RESET}\n" "网络名称" "驱动" "子网" "容器数"
+    separator "─" "$GRAY"
+
+    docker network ls --format '{{.Name}}|{{.Driver}}' 2>/dev/null | while IFS='|' read -r nname ndriver; do
+        local subnet
+        subnet=$(docker network inspect "$nname" --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null)
+        local container_count
+        container_count=$(docker network inspect "$nname" --format '{{len .Containers}}' 2>/dev/null || echo "0")
+        printf "  ${CYAN}  %-20s${RESET}  %-12s  %-18s  %s\n" \
+            "${nname:0:20}" "$ndriver" "${subnet:-N/A}" "$container_count"
+    done
+
+    # ── 端口映射汇总 ──
+    echo
+    echo -e "  ${BOLD}端口映射汇总:${RESET}"
+    printf "  ${GRAY}  %-25s  %-15s  %s${RESET}\n" "容器名称" "宿主机端口" "容器端口"
+    separator "─" "$GRAY"
+
+    docker ps --format '{{.Names}}|{{.Ports}}' 2>/dev/null | while IFS='|' read -r pname pports; do
+        if [ -n "$pports" ] && [ "$pports" != "" ]; then
+            # 解析端口映射，可能有多个
+            echo "$pports" | tr ',' '\n' | while read -r mapping; do
+                mapping=$(echo "$mapping" | xargs)
+                if echo "$mapping" | grep -q "->"; then
+                    local host_part=$(echo "$mapping" | awk -F'->' '{print $1}' | xargs)
+                    local container_part=$(echo "$mapping" | awk -F'->' '{print $2}' | xargs)
+                    printf "  ${WHITE}  %-25s${RESET}  ${GREEN}%-15s${RESET}  ${CYAN}%s${RESET}\n" \
+                        "${pname:0:25}" "$host_part" "$container_part"
+                fi
+            done
+        fi
+    done
+
+    # ── Docker 镜像信息 ──
+    echo
+    echo -e "  ${BOLD}Docker 镜像 (TOP 15):${RESET}"
+    printf "  ${GRAY}  %-35s  %-15s  %-12s  %s${RESET}\n" "镜像名称" "标签" "大小" "创建时间"
+    separator "─" "$GRAY"
+
+    docker images --format '{{.Repository}}|{{.Tag}}|{{.Size}}|{{.CreatedSince}}' 2>/dev/null | head -15 | while IFS='|' read -r iname itag isize icreated; do
+        printf "  ${CYAN}  %-35s${RESET}  %-15s  %-12s  ${GRAY}%s${RESET}\n" \
+            "${iname:0:35}" "${itag:0:15}" "$isize" "$icreated"
+    done
+
+    # 检查悬空镜像
+    local dangling_count
+    dangling_count=$(docker images -f "dangling=true" -q 2>/dev/null | wc -l)
+    if [ "$dangling_count" -gt 0 ]; then
+        status_badge "WARN" "发现 ${dangling_count} 个悬空镜像 (无标签)，建议清理: docker image prune"
+    fi
+
+    # ── Docker 磁盘使用 ──
+    echo
+    echo -e "  ${BOLD}Docker 磁盘使用:${RESET}"
+    docker system df 2>/dev/null | while read -r line; do
+        echo -e "  ${GRAY}  ${line}${RESET}"
+    done
+
+    # ── Docker Compose 项目检测 ──
+    echo
+    echo -e "  ${BOLD}Docker Compose 项目:${RESET}"
+    if command -v docker-compose &>/dev/null || docker compose version &>/dev/null 2>&1; then
+        # 尝试通过容器标签检测 compose 项目
+        local compose_projects
+        compose_projects=$(docker ps --format '{{.Labels}}' 2>/dev/null | grep -oP 'com\.docker\.compose\.project=\K[^,]+' | sort -u)
+        if [ -n "$compose_projects" ]; then
+            echo "$compose_projects" | while read -r project; do
+                local proj_containers
+                proj_containers=$(docker ps --filter "label=com.docker.compose.project=${project}" --format '{{.Names}}' 2>/dev/null | tr '\n' ', ' | sed 's/,$//')
+                printf "  ${GREEN}  📦 %-20s${RESET}  容器: ${GRAY}%s${RESET}\n" "$project" "$proj_containers"
+            done
+        else
+            echo -e "  ${GRAY}  未检测到 Compose 项目${RESET}"
+        fi
+    else
+        echo -e "  ${GRAY}  Docker Compose 未安装${RESET}"
+    fi
+
+    # ── 容器健康检查 ──
+    echo
+    echo -e "  ${BOLD}容器健康状态:${RESET}"
+    local has_health=0
+    docker ps --format '{{.ID}}|{{.Names}}' 2>/dev/null | while IFS='|' read -r hid hname; do
+        local health
+        health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}无健康检查{{end}}' "$hid" 2>/dev/null)
+        case "$health" in
+            healthy)
+                printf "  ${GREEN}  ✓ %-25s${RESET}  ${GREEN}健康${RESET}\n" "$hname"
+                ;;
+            unhealthy)
+                printf "  ${RED}  ✗ %-25s${RESET}  ${RED}不健康${RESET}\n" "$hname"
+                status_badge "CRIT" "容器 ${hname} 健康检查失败！"
+                ;;
+            starting)
+                printf "  ${YELLOW}  ⏳ %-25s${RESET}  ${YELLOW}启动中${RESET}\n" "$hname"
+                ;;
+            *)
+                printf "  ${GRAY}  - %-25s${RESET}  ${GRAY}${health}${RESET}\n" "$hname"
+                ;;
+        esac
+    done
+
+    # ── 容器重启策略 ──
+    echo
+    echo -e "  ${BOLD}容器重启策略:${RESET}"
+    docker ps -a --format '{{.ID}}|{{.Names}}' 2>/dev/null | while IFS='|' read -r rid rname; do
+        local restart_policy
+        restart_policy=$(docker inspect --format '{{.HostConfig.RestartPolicy.Name}}' "$rid" 2>/dev/null)
+        local restart_count
+        restart_count=$(docker inspect --format '{{.RestartCount}}' "$rid" 2>/dev/null)
+        if [ "$restart_count" -gt 5 ]; then
+            printf "  ${RED}  ⚠ %-25s${RESET}  策略: %-15s  ${RED}重启次数: %s${RESET}\n" \
+                "${rname:0:25}" "$restart_policy" "$restart_count"
+            status_badge "WARN" "容器 ${rname} 已重启 ${restart_count} 次，可能存在问题"
+        else
+            printf "  ${GRAY}  %-27s${RESET}  策略: %-15s  重启次数: %s\n" \
+                "${rname:0:25}" "$restart_policy" "$restart_count"
+        fi
+    done
+
+    # ── 保存到报告 ──
+    {
+        echo ""
+        echo "=== Docker 容器部署情况 ==="
+        echo "Docker 版本: $docker_version"
+        echo "容器总数: $total_containers (运行: $running_containers, 停止: $stopped_containers)"
+        echo ""
+        echo "--- 运行中的容器 ---"
+        docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}' 2>/dev/null
+        echo ""
+        echo "--- 容器资源使用 ---"
+        docker stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.NetIO}}' 2>/dev/null
+        echo ""
+        echo "--- Docker 镜像 ---"
+        docker images --format 'table {{.Repository}}\t{{.Tag}}\t{{.Size}}' 2>/dev/null
+        echo ""
+    } >> "$REPORT_FILE"
+}
+
 realtime_monitor() {
     clear
     print_banner
@@ -963,6 +1239,7 @@ main() {
             scan_processes
             scan_security
             scan_logs
+            scan_docker
             print_summary
             ;;
         --help|-h)
